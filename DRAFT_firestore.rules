@@ -43,14 +43,32 @@ service cloud.firestore {
       );
     }
 
+    function isApprovedUser() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'approved';
+    }
+
+    function isApprovedEquipmentOwner() {
+      return isApprovedUser()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'equipment_owner';
+    }
+
     // --- Validation Blueprints ---
     function isValidUserProfile(data) {
-      return data.keys().hasAll(['uid', 'displayName', 'village', 'role', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'village', 'role', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['uid', 'displayName', 'village', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'village', 'role', 'status',
+          'reviewedBy', 'reviewedAt', 'reviewNote', 'createdAt', 'updatedAt'
+        ])
         && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && data.village is string && data.village.size() >= 1 && data.village.size() <= 120
-        && data.role in ['farmer', 'admin']
+        && data.role in ['farmer', 'equipment_owner', 'admin']
+        && data.status in ['pending', 'approved', 'rejected']
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 160))
+        && (!('reviewedAt' in data) || data.reviewedAt is timestamp)
+        && (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 300))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -64,6 +82,16 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidApprovalHistory(data) {
+      return data.keys().hasAll(['userId', 'action', 'note', 'reviewedBy', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'action', 'note', 'reviewedBy', 'createdAt'])
+        && isValidId(data.userId)
+        && data.action in ['pending', 'approved', 'rejected']
+        && data.note is string && data.note.size() <= 300
+        && data.reviewedBy is string && data.reviewedBy.size() >= 1 && data.reviewedBy.size() <= 160
+        && data.createdAt is timestamp;
+    }
+
     function isValidEquipment(data) {
       return data.keys().hasAll([
           'id', 'name', 'category', 'purpose', 'horsepowerOrCapacity',
@@ -71,7 +99,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'name', 'category', 'purpose', 'horsepowerOrCapacity',
-          'hourlyRate', 'dailyRate', 'available', 'availabilityNote', 'hubs', 'updatedAt'
+          'hourlyRate', 'dailyRate', 'available', 'availabilityNote', 'hubs',
+          'ownerId', 'ownerName', 'updatedAt'
         ])
         && isValidId(data.id)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
@@ -84,6 +113,8 @@ service cloud.firestore {
         && data.availabilityNote is string && data.availabilityNote.size() <= 240
         && data.hubs is list && data.hubs.size() <= 10
         && (data.hubs.size() == 0 || data.hubs[0] is string)
+        && (!('ownerId' in data) || isValidId(data.ownerId))
+        && (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 120))
         && data.updatedAt is timestamp;
     }
 
@@ -105,7 +136,30 @@ service cloud.firestore {
         && data.durationHours is number && data.durationHours >= 1 && data.durationHours <= 72
         && data.estimatedTotal is number && data.estimatedTotal >= 0 && data.estimatedTotal <= 10000000
         && data.notes is string && data.notes.size() <= 300
-        && data.status in ['Pending Admin Approval', 'Approved', 'Completed', 'Cancelled']
+        && data.status in [
+          'pending', 'approved', 'confirmed', 'rejected', 'completed', 'cancelled',
+          'Pending Admin Approval', 'Approved', 'Completed', 'Cancelled'
+        ]
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['userId', 'type', 'title', 'message', 'read', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'type', 'title', 'message', 'relatedId', 'read', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.type in [
+          'registration_submitted',
+          'account_approved',
+          'account_rejected',
+          'booking_created',
+          'booking_updated',
+          'equipment_added'
+        ]
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 400
+        && (!('relatedId' in data) || isValidId(data.relatedId))
+        && data.read is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -146,7 +200,7 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // 2. Farmer profiles (strict owner/admin access; no self-assigned admin role)
+    // 2. Farmer & Equipment-Owner profiles (strict owner/admin access; no self-assigned admin or self-approval)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
@@ -156,7 +210,11 @@ service cloud.firestore {
         && isValidUserProfile(incoming())
         && isOwner(userId)
         && incoming().uid == request.auth.uid
-        && incoming().role == 'farmer'
+        && incoming().role in ['farmer', 'equipment_owner']
+        && incoming().status == 'pending'
+        && !('reviewedBy' in incoming())
+        && !('reviewedAt' in incoming())
+        && !('reviewNote' in incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -167,15 +225,22 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
+          // Tier 1: Owner can only edit displayName/village (never role or approval status)
           (isOwner(userId)
             && incoming().role == existing().role
+            && incoming().status == existing().status
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'village', 'updatedAt']))
-          || isAdmin()
+          // Tier 2: Admin can approve, reject, or review accounts
+          || (isAdmin()
+            && (!('reviewedAt' in incoming()) || incoming().reviewedAt == request.time)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'reviewedBy', 'reviewedAt', 'reviewNote', 'displayName', 'village', 'updatedAt'
+            ]))
         );
 
       allow delete: if false;
 
-      // 3. Isolated PII contact subcollection (Master Gate checks parent user doc)
+      // 2a. Isolated PII contact subcollection (Master Gate checks parent user doc)
       match /private/{docId} {
         allow get: if isValidId(userId)
           && isValidId(docId)
@@ -211,33 +276,72 @@ service cloud.firestore {
 
         allow delete: if false;
       }
+
+      // 2b. Immutable admin approval/rejection history (Master Gate checks parent user doc)
+      match /approvalHistory/{eventId} {
+        allow get: if isValidId(userId)
+          && isValidId(eventId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow list: if isValidId(userId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow create: if isAdmin()
+          && isValidId(userId)
+          && isValidId(eventId)
+          && isValidApprovalHistory(incoming())
+          && incoming().userId == userId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update, delete: if false;
+      }
     }
 
-    // 4. Equipment catalog (publicly readable; admin-only writes)
+    // 3. Equipment catalog (publicly readable; admin or approved equipment owner for own listings)
     match /equipment/{equipmentId} {
       allow get: if isValidId(equipmentId);
       allow list: if true;
 
-      allow create: if isAdmin()
+      allow create: if isVerifiedUser()
         && isValidId(equipmentId)
         && isValidEquipment(incoming())
         && incoming().id == equipmentId
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (isApprovedEquipmentOwner() && ('ownerId' in incoming()) && incoming().ownerId == request.auth.uid)
+        );
 
-      allow update: if isAdmin()
+      allow update: if isVerifiedUser()
         && isValidId(equipmentId)
         && isValidEquipment(incoming())
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'category', 'purpose', 'horsepowerOrCapacity',
-          'hourlyRate', 'dailyRate', 'available', 'availabilityNote', 'hubs', 'updatedAt'
-        ]);
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'category', 'purpose', 'horsepowerOrCapacity',
+            'hourlyRate', 'dailyRate', 'available', 'availabilityNote', 'hubs',
+            'ownerId', 'ownerName', 'updatedAt'
+          ]))
+          || (isApprovedEquipmentOwner()
+            && ('ownerId' in existing())
+            && existing().ownerId == request.auth.uid
+            && incoming().ownerId == existing().ownerId
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'category', 'purpose', 'horsepowerOrCapacity',
+              'hourlyRate', 'dailyRate', 'available', 'availabilityNote', 'hubs', 'updatedAt'
+            ]))
+        );
 
-      allow delete: if isAdmin() && isValidId(equipmentId);
+      allow delete: if isValidId(equipmentId) && (
+        isAdmin()
+        || (isApprovedEquipmentOwner() && ('ownerId' in existing()) && existing().ownerId == request.auth.uid)
+      );
     }
 
-    // 5. Bookings (owner/admin read; verified owner create; action-based update + terminal lock)
+    // 4. Bookings (owner/admin read; approved farmer/admin create; action-based update + terminal lock)
     match /bookings/{bookingId} {
       allow get: if isValidId(bookingId)
         && isSignedIn()
@@ -250,9 +354,10 @@ service cloud.firestore {
         && isValidId(bookingId)
         && isValidBooking(incoming())
         && incoming().userId == request.auth.uid
-        && incoming().status == 'Pending Admin Approval'
+        && incoming().status in ['pending', 'Pending Admin Approval']
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (isAdmin() || isApprovedUser());
 
       allow update: if isVerifiedUser()
         && isValidId(bookingId)
@@ -266,12 +371,48 @@ service cloud.firestore {
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
           // Tier 2: Owner can only cancel active (non-terminal) bookings
           || (existing().userId == request.auth.uid
-            && existing().status in ['Pending Admin Approval', 'Approved']
-            && incoming().status == 'Cancelled'
+            && existing().status in ['pending', 'approved', 'confirmed', 'Pending Admin Approval', 'Approved']
+            && incoming().status in ['cancelled', 'Cancelled']
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
         );
 
       allow delete: if false;
+    }
+
+    // 5. Notifications (strict recipient or admin access; non-admins can only notify 'admin')
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId)
+        && isSignedIn()
+        && (existing().userId == request.auth.uid || isAdmin());
+
+      allow list: if isSignedIn()
+        && (existing().userId == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().read == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (incoming().userId == 'admin'
+            && incoming().type in ['registration_submitted', 'booking_created', 'equipment_added'])
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().userId == existing().userId
+        && incoming().type == existing().type
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (existing().userId == request.auth.uid || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(notificationId)
+        && (existing().userId == request.auth.uid || isAdmin());
     }
 
     // 6. Loan repayment reminders (strictly owner or admin)

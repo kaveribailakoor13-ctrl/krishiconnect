@@ -843,7 +843,13 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: 'You are not authorized to modify another farmer’s booking.' });
       return;
     }
-    if (booking.status === 'Completed' || booking.status === 'Cancelled') {
+    if (
+      booking.status === 'Completed' ||
+      booking.status === 'completed' ||
+      booking.status === 'Cancelled' ||
+      booking.status === 'cancelled' ||
+      booking.status === 'rejected'
+    ) {
       res.status(400).json({ error: `Cannot cancel a booking that is already ${booking.status}.` });
       return;
     }
@@ -1130,6 +1136,12 @@ async function startServer(): Promise<void> {
     }
     const { status } = req.body as { status?: BookingRecord['status'] };
     const allowed: BookingRecord['status'][] = [
+      'pending',
+      'approved',
+      'confirmed',
+      'rejected',
+      'completed',
+      'cancelled',
       'Pending Admin Approval',
       'Approved',
       'Completed',

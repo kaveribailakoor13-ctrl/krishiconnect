@@ -23,16 +23,18 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { CHATBOT_STRINGS, detectScriptLanguage } from '../i18n/chatbotStrings.ts';
-import type {
-  BookingDraft,
-  BookingRecord,
-  ChatMessage,
-  EquipmentItem,
-  FieldAdvisorInput,
-  LanguageCode,
-  ReminderDraft,
-  UserPublic,
-  WeatherResponse,
+import {
+  formatBookingStatusLabel,
+  isConfirmedBookingStatus,
+  type BookingDraft,
+  type BookingRecord,
+  type ChatMessage,
+  type EquipmentItem,
+  type FieldAdvisorInput,
+  type LanguageCode,
+  type ReminderDraft,
+  type UserPublic,
+  type WeatherResponse,
 } from '../types.ts';
 import { auth } from '../firebase.ts';
 import {
@@ -853,6 +855,20 @@ export const ChatbotAssistant: React.FC<ChatbotAssistantProps> = ({
       onOpenAuth();
       return;
     }
+    if (user.role === 'admin') {
+      setActionNotice('Please sign in with a farmer account to submit equipment bookings.');
+      return;
+    }
+    if (user.authProvider === 'firebase') {
+      if (!auth.currentUser?.emailVerified) {
+        setActionNotice('Please verify your email address before confirming a booking.');
+        return;
+      }
+      if (user.accountStatus !== 'approved') {
+        setActionNotice('Your account is awaiting Admin approval before you can submit equipment bookings.');
+        return;
+      }
+    }
     setBookingBusyId(msgId);
     setActionNotice(null);
     try {
@@ -865,8 +881,9 @@ export const ChatbotAssistant: React.FC<ChatbotAssistantProps> = ({
         const estimatedTotal = equip
           ? fullDays * equip.dailyRate + remHours * equip.hourlyRate
           : 0;
+        const uniqueId = `KC-BK-${Date.now().toString(36).slice(-4).toUpperCase()}${Math.floor(100 + Math.random() * 900)}`;
         booking = await saveBookingToFirestore(auth.currentUser, {
-          id: `KC-BK-${Math.floor(1050 + Math.random() * 8900)}`,
+          id: uniqueId,
           farmerName: user.name,
           equipmentId: draft.equipmentId,
           equipmentName: draft.equipmentName,
@@ -895,7 +912,19 @@ export const ChatbotAssistant: React.FC<ChatbotAssistantProps> = ({
         ),
       );
     } catch (err) {
-      setActionNotice(err instanceof Error ? err.message : 'Booking submission failed.');
+      const raw = err instanceof Error ? err.message : 'Booking submission failed.';
+      let friendly = raw;
+      try {
+        const parsed = JSON.parse(raw) as { error?: string };
+        if (parsed && typeof parsed.error === 'string') {
+          friendly = parsed.error.includes('permission')
+            ? 'Unable to save booking to Firebase Firestore due to permissions. Please ensure you are signed in with a verified farmer account.'
+            : parsed.error;
+        }
+      } catch {
+        // Keep original message
+      }
+      setActionNotice(friendly);
     } finally {
       setBookingBusyId(null);
     }
@@ -1567,7 +1596,9 @@ export const ChatbotAssistant: React.FC<ChatbotAssistantProps> = ({
                       ? (bookings?.find((b) => b.id === msg.bookingResult!.id)?.status ??
                         msg.bookingResult.status)
                       : null;
-                    const isBookingApproved = liveBookingStatus === 'Approved';
+                    const isBookingApproved = liveBookingStatus
+                      ? isConfirmedBookingStatus(liveBookingStatus)
+                      : false;
 
                     return (
                       <motion.div
@@ -1738,7 +1769,7 @@ export const ChatbotAssistant: React.FC<ChatbotAssistantProps> = ({
                                   ? `Booking Approved — ${msg.bookingResult.id}`
                                   : `Booking Submitted — ${msg.bookingResult.id}`}
                               </span>{' '}
-                              ({liveBookingStatus})
+                              ({liveBookingStatus ? formatBookingStatusLabel(liveBookingStatus) : ''})
                             </div>
                           </div>
                         )}
@@ -1982,7 +2013,9 @@ export const ChatbotAssistant: React.FC<ChatbotAssistantProps> = ({
                   ? (bookings?.find((b) => b.id === msg.bookingResult!.id)?.status ??
                     msg.bookingResult.status)
                   : null;
-                const isBookingApproved = liveBookingStatus === 'Approved';
+                const isBookingApproved = liveBookingStatus
+                  ? isConfirmedBookingStatus(liveBookingStatus)
+                  : false;
 
                 return (
                   <motion.div
@@ -2297,7 +2330,7 @@ export const ChatbotAssistant: React.FC<ChatbotAssistantProps> = ({
                                 isBookingApproved ? 'text-emerald-800' : 'text-amber-700'
                               }`}
                             >
-                              {liveBookingStatus}
+                              {liveBookingStatus ? formatBookingStatusLabel(liveBookingStatus) : ''}
                             </span>{' '}
                             · Estimated:{' '}
                             <span className="font-mono-tabular font-semibold">₹{msg.bookingResult.estimatedTotal}</span>

@@ -1,6 +1,8 @@
 export type LanguageCode = 'kn' | 'en' | 'hi' | 'te';
 
-export type UserRole = 'farmer' | 'admin';
+export type UserRole = 'farmer' | 'equipment_owner' | 'admin';
+
+export type AccountStatus = 'pending' | 'approved' | 'rejected';
 
 export interface UserPublic {
   id: string;
@@ -8,11 +10,59 @@ export interface UserPublic {
   phone: string;
   village: string;
   role: UserRole;
+  accountStatus?: AccountStatus;
+  reviewNote?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
   isDemo?: boolean;
   email?: string;
   phoneVerified?: boolean;
   emailVerified?: boolean;
   authProvider?: 'local' | 'firebase';
+}
+
+export interface ManagedUserProfile {
+  uid: string;
+  displayName: string;
+  village: string;
+  role: UserRole;
+  status: AccountStatus;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  reviewNote?: string;
+  createdAt: string;
+  updatedAt: string;
+  email?: string;
+  phone?: string;
+}
+
+export interface ApprovalHistoryEntry {
+  id: string;
+  userId: string;
+  action: AccountStatus;
+  note: string;
+  reviewedBy: string;
+  createdAt: string;
+}
+
+export type NotificationType =
+  | 'registration_submitted'
+  | 'account_approved'
+  | 'account_rejected'
+  | 'booking_created'
+  | 'booking_updated'
+  | 'equipment_added';
+
+export interface NotificationRecord {
+  id: string;
+  userId: string;
+  type: NotificationType;
+  title: string;
+  message: string;
+  relatedId?: string;
+  read: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface AdminUserSummary {
@@ -76,9 +126,69 @@ export interface EquipmentItem {
   imageUrl?: string;
   specs: string[];
   isDemoData: boolean;
+  ownerId?: string;
+  ownerName?: string;
 }
 
-export type BookingStatus = 'Pending Admin Approval' | 'Approved' | 'Completed' | 'Cancelled';
+export type BookingStatus =
+  | 'pending'
+  | 'approved'
+  | 'confirmed'
+  | 'rejected'
+  | 'completed'
+  | 'cancelled'
+  | 'Pending Admin Approval'
+  | 'Approved'
+  | 'Completed'
+  | 'Cancelled';
+
+export function isPendingBookingStatus(status: BookingStatus): boolean {
+  return status === 'pending' || status === 'Pending Admin Approval';
+}
+
+export function isConfirmedBookingStatus(status: BookingStatus): boolean {
+  return status === 'approved' || status === 'confirmed' || status === 'Approved';
+}
+
+export function isRejectedBookingStatus(status: BookingStatus): boolean {
+  return status === 'rejected';
+}
+
+export function isCancelledBookingStatus(status: BookingStatus): boolean {
+  return status === 'cancelled' || status === 'Cancelled';
+}
+
+export function isCompletedBookingStatus(status: BookingStatus): boolean {
+  return status === 'completed' || status === 'Completed';
+}
+
+export function isActiveBookingStatus(status: BookingStatus): boolean {
+  return isPendingBookingStatus(status) || isConfirmedBookingStatus(status);
+}
+
+export function formatBookingStatusLabel(status: BookingStatus): string {
+  switch (status) {
+    case 'pending':
+      return 'Pending';
+    case 'Pending Admin Approval':
+      return 'Pending Admin Approval';
+    case 'approved':
+    case 'Approved':
+      return 'Approved';
+    case 'confirmed':
+      return 'Confirmed';
+    case 'rejected':
+      return 'Rejected';
+    case 'completed':
+    case 'Completed':
+      return 'Completed';
+    case 'cancelled':
+    case 'Cancelled':
+      return 'Cancelled';
+    default:
+      return status;
+  }
+}
 
 export interface BookingRecord {
   id: string;

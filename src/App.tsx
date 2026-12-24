@@ -12,41 +12,58 @@ import {
   MapPin,
   MessageSquare,
   Mic,
+  Plus,
   Search,
   Tractor,
   Trash2,
   User,
   X,
 } from 'lucide-react';
-import { onAuthStateChanged, signOut, type User as FirebaseUser } from 'firebase/auth';
+import { onAuthStateChanged, sendEmailVerification, signOut, type User as FirebaseUser } from 'firebase/auth';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 import { ChatbotAssistant } from './components/ChatbotAssistant.tsx';
 import { AiLeafLogo, GrowingPlantSuccess } from './components/GrowingAnimations.tsx';
 import { auth } from './firebase.ts';
+import { testConnection } from './firebase.ts';
 import {
+  deleteEquipmentFromFirestore,
   deleteReminderFromFirestore,
   ensureFirebaseUserProfile,
   isFirebaseAdminUser,
   loadAlertsFromFirestore,
+  markNotificationReadInFirestore,
   saveBookingToFirestore,
+  saveEquipmentToFirestore,
   saveReminderToFirestore,
+  subscribeToAllUsers,
   subscribeToBookings,
+  subscribeToCurrentUserProfile,
+  subscribeToEquipment,
+  subscribeToNotifications,
   subscribeToReminders,
   updateBookingStatusInFirestore,
 } from './services/firestoreService.ts';
-import type {
-  AvailabilityAlert,
-  BookingRecord,
-  EquipmentItem,
-  FarmerLoanRecord,
-  KnowledgeBase,
-  LanguageCode,
-  LoanProgram,
-  RepaymentReminder,
-  UserPublic,
-  WeatherResponse,
+import {
+  formatBookingStatusLabel,
+  isActiveBookingStatus,
+  isCancelledBookingStatus,
+  isConfirmedBookingStatus,
+  isPendingBookingStatus,
+  isRejectedBookingStatus,
+  type AvailabilityAlert,
+  type BookingRecord,
+  type EquipmentItem,
+  type FarmerLoanRecord,
+  type KnowledgeBase,
+  type LanguageCode,
+  type LoanProgram,
+  type ManagedUserProfile,
+  type NotificationRecord,
+  type RepaymentReminder,
+  type UserPublic,
+  type WeatherResponse,
 } from './types.ts';
 import { api, setAuthToken } from './utils/api.ts';
 import {
@@ -73,6 +90,25 @@ const CATEGORIES = [
   'Plough',
 ] as const;
 
+function formatUserFacingError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : fallback;
+  try {
+    const parsed = JSON.parse(raw) as { error?: string };
+    if (parsed && typeof parsed.error === 'string') {
+      if (parsed.error.toLowerCase().includes('permission')) {
+        return 'Permission denied while saving to Firebase Firestore. Please make sure you are signed in with a verified farmer account.';
+      }
+      if (parsed.error.toLowerCase().includes('offline') || parsed.error.toLowerCase().includes('network')) {
+        return 'Unable to reach Firebase Firestore right now. Please check your internet connection and try again.';
+      }
+      return parsed.error;
+    }
+  } catch {
+    // Plain error message
+  }
+  return raw || fallback;
+}
+
 function ImplementFallbackIllustration({ category }: { category: EquipmentItem['category'] }) {
   return (
     <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-emerald-50 via-white to-slate-100 p-6 text-emerald-800">
@@ -97,31 +133,34 @@ function ImplementFallbackIllustration({ category }: { category: EquipmentItem['
 function BookingStatusBadge({ status }: { status: BookingRecord['status'] }) {
   const prevStatusRef = useRef<BookingRecord['status']>(status);
   const [pulseApproved, setPulseApproved] = useState(false);
+  const isConfirmed = isConfirmedBookingStatus(status);
+  const isPending = isPendingBookingStatus(status);
+  const isCancelledOrRejected = isCancelledBookingStatus(status) || isRejectedBookingStatus(status);
+  const label = formatBookingStatusLabel(status);
 
   useEffect(() => {
     const prev = prevStatusRef.current;
     prevStatusRef.current = status;
 
-    if (prev !== 'Approved' && status === 'Approved') {
+    if (!isConfirmedBookingStatus(prev) && isConfirmed) {
       setPulseApproved(true);
       const timer = window.setTimeout(() => setPulseApproved(false), 1400);
       return () => window.clearTimeout(timer);
     }
 
-    if (status !== 'Approved') {
+    if (!isConfirmed) {
       setPulseApproved(false);
     }
     return undefined;
-  }, [status]);
+  }, [status, isConfirmed]);
 
-  const badgeTone =
-    status === 'Approved'
-      ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
-      : status === 'Pending Admin Approval'
-        ? 'bg-amber-50 text-amber-700 ring-amber-200'
-        : status === 'Cancelled'
-          ? 'bg-red-50 text-red-700 ring-red-200'
-          : 'bg-slate-100 text-slate-700 ring-slate-200';
+  const badgeTone = isConfirmed
+    ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+    : isPending
+      ? 'bg-amber-50 text-amber-700 ring-amber-200'
+      : isCancelledOrRejected
+        ? 'bg-red-50 text-red-700 ring-red-200'
+        : 'bg-slate-100 text-slate-700 ring-slate-200';
 
   return (
     <div className="relative inline-flex min-h-[28px] items-center py-0.5">
@@ -130,7 +169,7 @@ function BookingStatusBadge({ status }: { status: BookingRecord['status'] }) {
           key={status}
           initial={{ opacity: 0, y: 6, scale: 0.98 }}
           animate={
-            pulseApproved && status === 'Approved'
+            pulseApproved && isConfirmed
               ? {
                   opacity: 1,
                   y: 0,
@@ -152,7 +191,7 @@ function BookingStatusBadge({ status }: { status: BookingRecord['status'] }) {
           }
           exit={{ opacity: 0, y: -6, scale: 0.98 }}
           transition={
-            pulseApproved && status === 'Approved'
+            pulseApproved && isConfirmed
               ? {
                   opacity: { duration: 0.24, ease: [0.22, 1, 0.36, 1] },
                   y: { duration: 0.24, ease: [0.22, 1, 0.36, 1] },
@@ -163,8 +202,8 @@ function BookingStatusBadge({ status }: { status: BookingRecord['status'] }) {
           }
           className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold ring-1 ring-inset transition-colors duration-200 ${badgeTone}`}
         >
-          {status === 'Approved' && <GrowingPlantSuccess className="h-4 w-4 shrink-0" />}
-          {status}
+          {isConfirmed && <GrowingPlantSuccess className="h-4 w-4 shrink-0" />}
+          {label}
         </motion.span>
       </AnimatePresence>
     </div>
@@ -179,14 +218,68 @@ export default function App() {
   const [language, setLanguage] = useState<LanguageCode>('en');
 
   // Core data
-  const [equipment, setEquipment] = useState<EquipmentItem[]>([]);
+  const [expressEquipment, setExpressEquipment] = useState<EquipmentItem[]>([]);
+  const [firestoreEquipment, setFirestoreEquipment] = useState<EquipmentItem[]>([]);
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
+  const [managedUsers, setManagedUsers] = useState<ManagedUserProfile[]>([]);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [loanPrograms, setLoanPrograms] = useState<LoanProgram[]>([]);
   const [userLoans, setUserLoans] = useState<FarmerLoanRecord[]>([]);
   const [reminders, setReminders] = useState<RepaymentReminder[]>([]);
   const [alerts, setAlerts] = useState<AvailabilityAlert[]>([]);
   const [knowledge, setKnowledge] = useState<KnowledgeBase>({ bookingRules: [], faqs: [] });
   const [weather, setWeather] = useState<WeatherResponse | null>(null);
+
+  // Merge seeded Express equipment catalog with live Firestore equipment listings
+  const equipment = useMemo<EquipmentItem[]>(() => {
+    if (firestoreEquipment.length === 0) return expressEquipment;
+    const byId = new Map<string, EquipmentItem>();
+    for (const item of expressEquipment) {
+      byId.set(item.id, item);
+    }
+    for (const fsItem of firestoreEquipment) {
+      const existing = byId.get(fsItem.id);
+      if (existing) {
+        byId.set(fsItem.id, {
+          ...existing,
+          ...fsItem,
+          suitableCrops: existing.suitableCrops,
+          suitableActivities: existing.suitableActivities,
+          specs: existing.specs,
+          imageUrl: existing.imageUrl,
+        });
+      } else {
+        byId.set(fsItem.id, fsItem);
+      }
+    }
+    return Array.from(byId.values());
+  }, [expressEquipment, firestoreEquipment]);
+
+  // Equipment owner modal & form state
+  const [ownerModalOpen, setOwnerModalOpen] = useState(false);
+  const [ownerEqBusy, setOwnerEqBusy] = useState(false);
+  const [ownerEqError, setOwnerEqError] = useState<string | null>(null);
+  const [ownerNewEq, setOwnerNewEq] = useState<{
+    name: string;
+    category: EquipmentItem['category'];
+    purpose: string;
+    horsepowerOrCapacity: string;
+    hourlyRate: number;
+    dailyRate: number;
+    available: boolean;
+    availabilityNote: string;
+    hubsText: string;
+  }>({
+    name: '',
+    category: 'Tractor',
+    purpose: '',
+    horsepowerOrCapacity: '',
+    hourlyRate: 500,
+    dailyRate: 3500,
+    available: true,
+    availabilityNote: 'Available for booking',
+    hubsText: 'Mandya',
+  });
   const [persistedLocation, setPersistedLocation] = useState<PersistedLocationState | null>(() =>
     loadPersistedLocation(),
   );
@@ -219,6 +312,7 @@ export default function App() {
 
   // Direct booking modal
   const [bookingEquipment, setBookingEquipment] = useState<EquipmentItem | null>(null);
+  const [pendingBookingEquipment, setPendingBookingEquipment] = useState<EquipmentItem | null>(null);
   const [bookVillage, setBookVillage] = useState('Mandya');
   const [bookDate, setBookDate] = useState(() => {
     const d = new Date(Date.now() + 86400000);
@@ -227,7 +321,20 @@ export default function App() {
   const [bookHours, setBookHours] = useState(4);
   const [bookNotes, setBookNotes] = useState('');
   const [bookBusy, setBookBusy] = useState(false);
+  const [bookError, setBookError] = useState<string | null>(null);
   const [pageBanner, setPageBanner] = useState<string | null>(null);
+  const [pageBannerTone, setPageBannerTone] = useState<'success' | 'error' | 'info'>('success');
+
+  const showPageBanner = useCallback(
+    (message: string, tone: 'success' | 'error' | 'info' = 'success', scrollTop = false) => {
+      setPageBanner(message);
+      setPageBannerTone(tone);
+      if (scrollTop && typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [],
+  );
 
   const loadPublicData = useCallback(async () => {
     try {
@@ -236,7 +343,7 @@ export default function App() {
         api.getKnowledge(),
         api.getLoans(),
       ]);
-      setEquipment(eqRes.equipment);
+      setExpressEquipment(eqRes.equipment);
       setKnowledge(knowRes.knowledge);
       setLoanPrograms(loanRes.loanPrograms);
     } finally {
@@ -247,6 +354,8 @@ export default function App() {
   const loadUserData = useCallback(async (currentUser: UserPublic | null) => {
     if (!currentUser) {
       setBookings([]);
+      setManagedUsers([]);
+      setNotifications([]);
       setUserLoans([]);
       setReminders([]);
       setAlerts([]);
@@ -505,6 +614,13 @@ export default function App() {
     }
   }, []);
 
+  // Test Firestore connection once on mount and subscribe to public equipment catalog
+  useEffect(() => {
+    void testConnection();
+    const unsubEq = subscribeToEquipment(setFirestoreEquipment);
+    return () => unsubEq();
+  }, []);
+
   // Subscribe to Firebase Auth state changes
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
@@ -523,21 +639,29 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // Real-time Firestore subscriptions (strictly gated on authReady + firebaseUser)
+  // Real-time Firestore subscriptions (strictly gated on authReady + firebaseUser + emailVerified)
   useEffect(() => {
     if (!authReady || !firebaseUser || user?.authProvider !== 'firebase') return;
+    if (!firebaseUser.emailVerified) return;
+
     const isAdmin = isFirebaseAdminUser(firebaseUser) || user.role === 'admin';
+    const unsubProfile = subscribeToCurrentUserProfile(firebaseUser, setUser);
     const unsubBookings = subscribeToBookings(firebaseUser, isAdmin, setBookings);
     const unsubReminders = subscribeToReminders(firebaseUser, setReminders);
+    const unsubNotifications = subscribeToNotifications(firebaseUser, isAdmin, setNotifications);
+    const unsubUsers = isAdmin ? subscribeToAllUsers(setManagedUsers) : () => undefined;
     loadAlertsFromFirestore(firebaseUser)
       .then(setAlerts)
       .catch(() => undefined);
 
     return () => {
+      unsubProfile();
       unsubBookings();
       unsubReminders();
+      unsubNotifications();
+      unsubUsers();
     };
-  }, [authReady, firebaseUser, user?.authProvider, user?.role]);
+  }, [authReady, firebaseUser, user?.authProvider, user?.role, firebaseUser?.emailVerified]);
 
   useEffect(() => {
     void loadUserData(user);
@@ -591,61 +715,162 @@ export default function App() {
     });
   };
 
-  const handleOpenBookingModal = (item: EquipmentItem) => {
+  const availableEquipment = useMemo(
+    () => equipment.filter((item) => item.available),
+    [equipment],
+  );
+
+  const handleOpenBookingModal = (item?: EquipmentItem) => {
+    const target = item ?? availableEquipment[0] ?? null;
+    if (!target) {
+      showPageBanner('No equipment is currently available for booking.', 'error', true);
+      return;
+    }
+    if (!target.available) {
+      showPageBanner(
+        `${target.name} is currently unavailable (${target.availabilityNote || 'check back later'}).`,
+        'info',
+        true,
+      );
+      return;
+    }
     if (!user) {
+      setPendingBookingEquipment(target);
+      setBookError(null);
       setAuthModalTab('farmer');
       setAuthModalOpen(true);
-      setPageBanner('Please sign in as a farmer to submit an equipment booking.');
+      showPageBanner(`Please sign in as a farmer to book ${target.name}.`, 'info', false);
       return;
     }
     if (user.role === 'admin') {
-      setPageBanner('Please sign in with a farmer account to book equipment.');
+      showPageBanner('Please sign in with a farmer account to book equipment.', 'info', true);
       return;
     }
-    setBookingEquipment(item);
+    if (user.authProvider === 'firebase') {
+      const fb = firebaseUser ?? auth.currentUser;
+      if (!fb?.emailVerified) {
+        showPageBanner(
+          'Please verify your email address before booking equipment.',
+          'info',
+          true,
+        );
+        return;
+      }
+      if (user.accountStatus === 'pending') {
+        showPageBanner(
+          'Your account is pending Admin approval. You will be able to book equipment once approved.',
+          'info',
+          true,
+        );
+        return;
+      }
+      if (user.accountStatus === 'rejected') {
+        showPageBanner(
+          user.reviewNote
+            ? `Your registration was not approved: ${user.reviewNote}`
+            : 'Your registration was not approved by the Hub Admin. Please contact support.',
+          'error',
+          true,
+        );
+        return;
+      }
+    }
+    if (!bookVillage.trim() && user.village) {
+      setBookVillage(user.village);
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(bookDate)) {
+      setBookDate(new Date(Date.now() + 86400000).toISOString().slice(0, 10));
+    }
+    setBookError(null);
+    setBookingEquipment(target);
   };
 
   const handleSubmitBooking = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!bookingEquipment) return;
+    if (!bookingEquipment) {
+      setBookError('Please select an available piece of equipment.');
+      return;
+    }
+    if (!bookingEquipment.available) {
+      setBookError(`${bookingEquipment.name} is currently unavailable. Please choose another machine.`);
+      return;
+    }
+    const cleanVillage = bookVillage.trim();
+    if (!cleanVillage) {
+      setBookError('Please enter your village or field location.');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(bookDate)) {
+      setBookError('Please choose a valid booking date.');
+      return;
+    }
+    const hours = Math.round(Number(bookHours));
+    if (!Number.isFinite(hours) || hours < 1 || hours > 72) {
+      setBookError('Duration must be between 1 and 72 hours.');
+      return;
+    }
+
+    setBookError(null);
     setBookBusy(true);
     try {
       let booking: BookingRecord;
-      if (user?.authProvider === 'firebase' && firebaseUser) {
-        const bkId = `KC-BK-${Math.floor(1050 + Math.random() * 8900)}`;
-        const fullDays = Math.floor(bookHours / 8);
-        const remHours = bookHours % 8;
+      if (user?.authProvider === 'firebase') {
+        const activeFbUser = firebaseUser ?? auth.currentUser;
+        if (!activeFbUser) {
+          setBookError('Your cloud sign-in session expired. Please sign in again to submit your booking.');
+          setBookBusy(false);
+          return;
+        }
+        if (!activeFbUser.emailVerified) {
+          setBookError('Please verify your email address before submitting a booking.');
+          setBookBusy(false);
+          return;
+        }
+        if (user.accountStatus !== 'approved') {
+          setBookError('Your account must be approved by the Hub Admin before submitting a booking.');
+          setBookBusy(false);
+          return;
+        }
+        if (!firebaseUser) {
+          setFirebaseUser(activeFbUser);
+        }
+        const bkId = `KC-BK-${Date.now().toString(36).slice(-4).toUpperCase()}${Math.floor(100 + Math.random() * 900)}`;
+        const fullDays = Math.floor(hours / 8);
+        const remHours = hours % 8;
         const estimatedTotal = fullDays * bookingEquipment.dailyRate + remHours * bookingEquipment.hourlyRate;
-        booking = await saveBookingToFirestore(firebaseUser, {
+        booking = await saveBookingToFirestore(activeFbUser, {
           id: bkId,
           farmerName: user.name,
           equipmentId: bookingEquipment.id,
           equipmentName: bookingEquipment.name,
-          village: bookVillage,
+          village: cleanVillage,
           date: bookDate,
-          durationHours: bookHours,
+          durationHours: hours,
           estimatedTotal,
-          notes: bookNotes,
+          notes: bookNotes.trim(),
         });
       } else {
         const res = await api.createBooking({
           equipmentId: bookingEquipment.id,
-          village: bookVillage,
+          village: cleanVillage,
           date: bookDate,
-          durationHours: bookHours,
-          notes: bookNotes,
+          durationHours: hours,
+          notes: bookNotes.trim(),
         });
         booking = res.booking;
         await refreshAll();
       }
       setBookingEquipment(null);
       setBookNotes('');
+      setBookError(null);
       setActiveSection('bookings');
-      setPageBanner(
+      showPageBanner(
         `Booking ${booking.id} submitted for ${booking.equipmentName}. Current status: ${booking.status}.`,
+        'success',
+        true,
       );
     } catch (err) {
-      setPageBanner(err instanceof Error ? err.message : 'Booking request failed.');
+      setBookError(formatUserFacingError(err, 'Booking request failed. Please try again.'));
     } finally {
       setBookBusy(false);
     }
@@ -653,18 +878,131 @@ export default function App() {
 
   const handleCancelBooking = async (id: string) => {
     try {
-      if (user?.authProvider === 'firebase' && firebaseUser) {
-        await updateBookingStatusInFirestore(id, 'Cancelled');
-        setPageBanner(`Booking ${id} has been cancelled.`);
+      if (user?.authProvider === 'firebase' && (firebaseUser ?? auth.currentUser)) {
+        await updateBookingStatusInFirestore(id, 'cancelled');
+        showPageBanner(`Booking ${id} has been cancelled.`, 'info', false);
       } else {
         const { booking } = await api.cancelBooking(id);
         await refreshAll();
-        setPageBanner(`Booking ${booking.id} has been cancelled.`);
+        showPageBanner(`Booking ${booking.id} has been cancelled.`, 'info', false);
       }
     } catch (err) {
-      setPageBanner(err instanceof Error ? err.message : 'Could not cancel booking.');
+      showPageBanner(formatUserFacingError(err, 'Could not cancel booking.'), 'error', true);
     }
   };
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    try {
+      await markNotificationReadInFirestore(notificationId);
+    } catch (err) {
+      showPageBanner(formatUserFacingError(err, 'Could not mark notification as read.'), 'error', false);
+    }
+  };
+
+  const handleVerifyEmailRefresh = async () => {
+    const fb = firebaseUser ?? auth.currentUser;
+    if (!fb) return;
+    try {
+      await fb.reload();
+      await fb.getIdToken(true);
+      const refreshed = auth.currentUser ?? fb;
+      if (!refreshed.emailVerified) {
+        showPageBanner(
+          'Your email is still unverified. Click the link in your inbox (check spam) and try again.',
+          'info',
+          true,
+        );
+        return;
+      }
+      setFirebaseUser(refreshed);
+      const profile = await ensureFirebaseUserProfile(refreshed);
+      setUser(profile);
+      showPageBanner(
+        profile.accountStatus === 'approved'
+          ? 'Email verified! Your account is active.'
+          : 'Email verified! Your registration has been submitted for Admin approval.',
+        'success',
+        true,
+      );
+    } catch (err) {
+      showPageBanner(formatUserFacingError(err, 'Could not check email verification status.'), 'error', true);
+    }
+  };
+
+  const handleResendVerificationBanner = async () => {
+    const fb = firebaseUser ?? auth.currentUser;
+    if (!fb) return;
+    try {
+      await sendEmailVerification(fb);
+      showPageBanner(`Verification email resent to ${fb.email}.`, 'success', true);
+    } catch (err) {
+      showPageBanner(formatUserFacingError(err, 'Could not resend verification email.'), 'error', true);
+    }
+  };
+
+  const handleOwnerCreateEquipment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const fb = firebaseUser ?? auth.currentUser;
+    if (!fb || !user || user.role !== 'equipment_owner' || user.accountStatus !== 'approved') {
+      setOwnerEqError('Only approved Equipment Owner accounts can list machinery.');
+      return;
+    }
+    setOwnerEqError(null);
+    setOwnerEqBusy(true);
+    try {
+      const hubs = ownerNewEq.hubsText
+        .split(',')
+        .map((h) => h.trim())
+        .filter(Boolean);
+      await saveEquipmentToFirestore(
+        fb,
+        {
+          name: ownerNewEq.name,
+          category: ownerNewEq.category,
+          purpose: ownerNewEq.purpose,
+          horsepowerOrCapacity: ownerNewEq.horsepowerOrCapacity,
+          hourlyRate: ownerNewEq.hourlyRate,
+          dailyRate: ownerNewEq.dailyRate,
+          available: ownerNewEq.available,
+          availabilityNote: ownerNewEq.availabilityNote,
+          hubs: hubs.length > 0 ? hubs : [user.village || 'Mandya'],
+          ownerName: user.name,
+        },
+        true,
+        false,
+      );
+      setOwnerNewEq({
+        name: '',
+        category: 'Tractor',
+        purpose: '',
+        horsepowerOrCapacity: '',
+        hourlyRate: 500,
+        dailyRate: 3500,
+        available: true,
+        availabilityNote: 'Available for booking',
+        hubsText: user.village || 'Mandya',
+      });
+      showPageBanner('Your equipment listing has been published to Cloud Firestore.', 'success', true);
+    } catch (err) {
+      setOwnerEqError(formatUserFacingError(err, 'Could not save equipment listing.'));
+    } finally {
+      setOwnerEqBusy(false);
+    }
+  };
+
+  const handleOwnerDeleteEquipment = async (item: EquipmentItem) => {
+    try {
+      await deleteEquipmentFromFirestore(item.id);
+      showPageBanner(`Removed ${item.name} from listings.`, 'info', false);
+    } catch (err) {
+      setOwnerEqError(formatUserFacingError(err, 'Could not remove equipment listing.'));
+    }
+  };
+
+  const ownerEquipment = useMemo(
+    () => (user?.role === 'equipment_owner' ? firestoreEquipment.filter((eq) => eq.ownerId === user.id) : []),
+    [user, firestoreEquipment],
+  );
 
   const handleSaveLoanReminder = async (loan: FarmerLoanRecord) => {
     if (!user) {
@@ -733,9 +1071,10 @@ export default function App() {
   }, [bookingEquipment, bookHours]);
 
   const launcherNotificationCount = useMemo(() => {
-    const approvedCount = bookings.filter((b) => b.status === 'Approved').length;
-    return reminders.length + approvedCount;
-  }, [bookings, reminders.length]);
+    const approvedCount = bookings.filter((b) => isConfirmedBookingStatus(b.status)).length;
+    const unreadNotifs = notifications.filter((n) => !n.read).length;
+    return reminders.length + approvedCount + unreadNotifs;
+  }, [bookings, reminders.length, notifications]);
 
   return (
     <MotionConfig reducedMotion="user">
@@ -849,16 +1188,98 @@ export default function App() {
       {/* Main Content */}
       <main id="top" className="mx-auto max-w-7xl px-4 py-8 sm:px-6 space-y-10">
         {pageBanner && (
-          <div className="flex items-center justify-between gap-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-950">
+          <div
+            role={pageBannerTone === 'error' ? 'alert' : 'status'}
+            className={`flex items-center justify-between gap-4 rounded-xl border px-4 py-3 text-sm ${
+              pageBannerTone === 'error'
+                ? 'border-red-200 bg-red-50 text-red-900'
+                : pageBannerTone === 'info'
+                  ? 'border-amber-200 bg-amber-50 text-amber-950'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-950'
+            }`}
+          >
             <span>{pageBanner}</span>
             <button
               type="button"
               onClick={() => setPageBanner(null)}
-              className="rounded p-1 text-emerald-800 hover:bg-emerald-100"
+              className={`rounded p-1 ${
+                pageBannerTone === 'error'
+                  ? 'text-red-700 hover:bg-red-100'
+                  : pageBannerTone === 'info'
+                    ? 'text-amber-800 hover:bg-amber-100'
+                    : 'text-emerald-800 hover:bg-emerald-100'
+              }`}
               aria-label="Dismiss banner"
             >
               <X className="h-4 w-4" />
             </button>
+          </div>
+        )}
+
+        {/* Firebase Account Verification / Approval Status Banner */}
+        {user?.authProvider === 'firebase' && user.role !== 'admin' && (
+          <>
+            {!user.emailVerified ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+                <div>
+                  <span className="font-semibold">Verify your email address:</span> Click the link
+                  sent to <span className="font-medium">{user.email}</span> to submit your profile
+                  for Admin approval and unlock bookings.
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleVerifyEmailRefresh()}
+                    className="rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800"
+                  >
+                    I&apos;ve Verified My Email
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleResendVerificationBanner()}
+                    className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    Resend Email
+                  </button>
+                </div>
+              </div>
+            ) : user.accountStatus === 'pending' ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+                <span className="font-semibold">Account Pending Admin Approval:</span> Welcome,{' '}
+                {user.name}. Your{' '}
+                {user.role === 'equipment_owner' ? 'Equipment Owner' : 'Farmer'} registration is
+                under review. Booking and listing features will unlock automatically once approved.
+              </div>
+            ) : user.accountStatus === 'rejected' ? (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
+                <span className="font-semibold">Registration Not Approved:</span>{' '}
+                {user.reviewNote || 'Your registration was declined by the Hub Admin.'}
+              </div>
+            ) : null}
+          </>
+        )}
+
+        {/* Equipment Owner quick action bar for approved owners */}
+        {user?.role === 'equipment_owner' && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/60 px-4 py-3 text-sm text-emerald-950">
+            <div>
+              <span className="font-semibold">Equipment Owner Portal:</span>{' '}
+              {user.accountStatus === 'approved'
+                ? `Manage your ${ownerEquipment.length} listed machine(s) directly in Cloud Firestore.`
+                : 'Listing tools unlock once your account is approved by the Hub Admin.'}
+            </div>
+            {user.accountStatus === 'approved' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOwnerEqError(null);
+                  setOwnerModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+              >
+                <Plus className="h-3.5 w-3.5" /> Manage My Equipment ({ownerEquipment.length})
+              </button>
+            )}
           </div>
         )}
 
@@ -1373,16 +1794,27 @@ export default function App() {
                   Track approval status, estimated charges, and manage pending requests.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setChatOpen(true);
-                  setChatInitialPrompt('Where is my equipment booking? Check my booking status.');
-                }}
-                className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800"
-              >
-                <MessageSquare className="h-4 w-4" /> Ask AI Booking Assistant
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {availableEquipment.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenBookingModal()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800"
+                  >
+                    <Tractor className="h-4 w-4" /> Book Equipment
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChatOpen(true);
+                    setChatInitialPrompt('Where is my equipment booking? Check my booking status.');
+                  }}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-50"
+                >
+                  <MessageSquare className="h-4 w-4 text-emerald-700" /> Ask AI Booking Assistant
+                </button>
+              </div>
             </div>
 
             {!user ? (
@@ -1446,7 +1878,7 @@ export default function App() {
                           <BookingStatusBadge status={bk.status} />
                         </td>
                         <td className="px-4 py-3.5 text-right">
-                          {bk.status === 'Pending Admin Approval' || bk.status === 'Approved' ? (
+                          {isActiveBookingStatus(bk.status) ? (
                             <button
                               type="button"
                               onClick={() => handleCancelBooking(bk.id)}
@@ -1462,6 +1894,46 @@ export default function App() {
                     ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+
+            {user?.authProvider === 'firebase' && notifications.length > 0 && (
+              <div className="rounded-xl border border-slate-200 bg-white">
+                <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+                  <div className="flex items-center gap-2">
+                    <Bell className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      Account Notifications ({notifications.filter((n) => !n.read).length} unread)
+                    </h3>
+                  </div>
+                </div>
+                <ul className="divide-y divide-slate-200">
+                  {notifications.slice(0, 10).map((ntf) => (
+                    <li
+                      key={ntf.id}
+                      className={`flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-xs ${
+                        ntf.read ? 'bg-white' : 'bg-emerald-50/40'
+                      }`}
+                    >
+                      <div>
+                        <div className="font-semibold text-slate-900">{ntf.title}</div>
+                        <p className="mt-0.5 text-slate-600">{ntf.message}</p>
+                        <p className="mt-0.5 font-mono-tabular text-[11px] text-slate-400">
+                          {new Date(ntf.createdAt).toLocaleString()}
+                        </p>
+                      </div>
+                      {!ntf.read && (
+                        <button
+                          type="button"
+                          onClick={() => void handleMarkNotificationRead(ntf.id)}
+                          className="rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          Mark Read
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
 
@@ -1759,6 +2231,9 @@ export default function App() {
             firebaseUser={firebaseUser}
             equipment={equipment}
             bookings={bookings}
+            managedUsers={managedUsers}
+            notifications={notifications}
+            onMarkNotificationRead={handleMarkNotificationRead}
             knowledge={knowledge}
             loanPrograms={loanPrograms}
             onRequestAdminLogin={() => {
@@ -1892,26 +2367,73 @@ export default function App() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="booking-modal-title"
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-              <h3 className="text-lg font-bold text-slate-900">Book {bookingEquipment.name}</h3>
+              <h3 id="booking-modal-title" className="text-lg font-bold text-slate-900">
+                Book {bookingEquipment.name}
+              </h3>
               <button
                 type="button"
-                onClick={() => setBookingEquipment(null)}
+                onClick={() => {
+                  setBookingEquipment(null);
+                  setBookError(null);
+                }}
+                aria-label="Close booking dialog"
                 className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
             <form onSubmit={handleSubmitBooking} className="mt-4 space-y-3.5 text-sm">
+              {bookError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800"
+                >
+                  {bookError}
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="booking-equipment-select" className="block font-medium text-slate-700">
+                  Selected Equipment
+                </label>
+                <select
+                  id="booking-equipment-select"
+                  value={bookingEquipment.id}
+                  onChange={(e) => {
+                    const next = availableEquipment.find((eq) => eq.id === e.target.value);
+                    if (next) {
+                      setBookingEquipment(next);
+                      setBookError(null);
+                    }
+                  }}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-emerald-700 focus:outline-none"
+                >
+                  {availableEquipment.map((eq) => (
+                    <option key={eq.id} value={eq.id}>
+                      {eq.name} — ₹{eq.hourlyRate}/hr · ₹{eq.dailyRate}/day
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-xs text-slate-500">
+                  {bookingEquipment.horsepowerOrCapacity} · Hubs: {bookingEquipment.hubs.join(', ')}
+                </p>
+              </div>
+
               <div>
                 <label className="block font-medium text-slate-700">Village / Field Location</label>
                 <input
                   type="text"
                   required
+                  maxLength={120}
                   value={bookVillage}
-                  onChange={(e) => setBookVillage(e.target.value)}
+                  onChange={(e) => {
+                    setBookVillage(e.target.value);
+                    if (bookError) setBookError(null);
+                  }}
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-emerald-700 focus:outline-none"
                 />
               </div>
@@ -1921,8 +2443,12 @@ export default function App() {
                   <input
                     type="date"
                     required
+                    min={new Date().toISOString().slice(0, 10)}
                     value={bookDate}
-                    onChange={(e) => setBookDate(e.target.value)}
+                    onChange={(e) => {
+                      setBookDate(e.target.value);
+                      if (bookError) setBookError(null);
+                    }}
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono-tabular focus:border-emerald-700 focus:outline-none"
                   />
                 </div>
@@ -1931,10 +2457,14 @@ export default function App() {
                   <input
                     type="number"
                     min={1}
-                    max={48}
+                    max={72}
                     required
                     value={bookHours}
-                    onChange={(e) => setBookHours(Math.max(1, Number(e.target.value)))}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setBookHours(Number.isFinite(val) ? Math.max(1, Math.min(72, Math.round(val))) : 1);
+                      if (bookError) setBookError(null);
+                    }}
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono-tabular focus:border-emerald-700 focus:outline-none"
                   />
                 </div>
@@ -1943,6 +2473,7 @@ export default function App() {
                 <label className="block font-medium text-slate-700">Field / Crop Notes</label>
                 <textarea
                   rows={2}
+                  maxLength={300}
                   value={bookNotes}
                   onChange={(e) => setBookNotes(e.target.value)}
                   placeholder="e.g. 3 acres paddy land preparation"
@@ -1963,7 +2494,10 @@ export default function App() {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setBookingEquipment(null)}
+                  onClick={() => {
+                    setBookingEquipment(null);
+                    setBookError(null);
+                  }}
                   className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700"
                 >
                   Cancel
@@ -1982,13 +2516,217 @@ export default function App() {
         </div>
       )}
 
+      {/* Equipment Owner Listing Management Modal */}
+      {ownerModalOpen && user?.role === 'equipment_owner' && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="owner-eq-modal-title"
+        >
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-5">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 id="owner-eq-modal-title" className="text-lg font-bold text-slate-900">
+                  Manage My Equipment Listings
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Add or remove your machinery directly in Cloud Firestore.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close owner equipment modal"
+                onClick={() => setOwnerModalOpen(false)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {ownerEqError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
+                {ownerEqError}
+              </div>
+            )}
+
+            <form
+              onSubmit={handleOwnerCreateEquipment}
+              className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-2 text-sm"
+            >
+              <div>
+                <label className="block text-xs font-medium text-slate-700">Machine Name</label>
+                <input
+                  type="text"
+                  required
+                  value={ownerNewEq.name}
+                  onChange={(e) => setOwnerNewEq((d) => ({ ...d, name: e.target.value }))}
+                  placeholder="e.g. John Deere 5050D Tractor"
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">Category</label>
+                <select
+                  value={ownerNewEq.category}
+                  onChange={(e) =>
+                    setOwnerNewEq((d) => ({
+                      ...d,
+                      category: e.target.value as EquipmentItem['category'],
+                    }))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                >
+                  {CATEGORIES.filter((c) => c !== 'All').map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700">Purpose / Details</label>
+                <input
+                  type="text"
+                  required
+                  value={ownerNewEq.purpose}
+                  onChange={(e) => setOwnerNewEq((d) => ({ ...d, purpose: e.target.value }))}
+                  placeholder="Tillage, sowing, haulage..."
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">HP / Capacity</label>
+                <input
+                  type="text"
+                  value={ownerNewEq.horsepowerOrCapacity}
+                  onChange={(e) =>
+                    setOwnerNewEq((d) => ({ ...d, horsepowerOrCapacity: e.target.value }))
+                  }
+                  placeholder="e.g. 50 HP"
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">Hubs (comma-separated)</label>
+                <input
+                  type="text"
+                  value={ownerNewEq.hubsText}
+                  onChange={(e) => setOwnerNewEq((d) => ({ ...d, hubsText: e.target.value }))}
+                  placeholder="Mandya"
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">Hourly Rate (₹)</label>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={ownerNewEq.hourlyRate}
+                  onChange={(e) =>
+                    setOwnerNewEq((d) => ({ ...d, hourlyRate: Number(e.target.value) }))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">Daily Rate (₹)</label>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={ownerNewEq.dailyRate}
+                  onChange={(e) =>
+                    setOwnerNewEq((d) => ({ ...d, dailyRate: Number(e.target.value) }))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div className="sm:col-span-2 flex justify-end pt-1">
+                <button
+                  type="submit"
+                  disabled={ownerEqBusy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {ownerEqBusy ? 'Saving...' : 'Add Equipment Listing'}
+                </button>
+              </div>
+            </form>
+
+            <div className="space-y-2">
+              <h4 className="text-xs font-semibold text-slate-700">
+                Your Listings ({ownerEquipment.length})
+              </h4>
+              {ownerEquipment.length === 0 ? (
+                <p className="text-xs text-slate-500">You have not listed any equipment yet.</p>
+              ) : (
+                <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200">
+                  {ownerEquipment.map((item) => (
+                    <li key={item.id} className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
+                      <div>
+                        <div className="font-semibold text-slate-900">{item.name}</div>
+                        <div className="text-slate-500">
+                          {item.category} · ₹{item.hourlyRate}/hr · ₹{item.dailyRate}/day ·{' '}
+                          {item.hubs.join(', ')}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${item.name}`}
+                        onClick={() => void handleOwnerDeleteEquipment(item)}
+                        className="rounded-md border border-red-200 p-1.5 text-red-700 hover:bg-red-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Auth Modal */}
       <AuthModal
         isOpen={authModalOpen}
         initialTab={authModalTab}
-        onClose={() => setAuthModalOpen(false)}
+        contextMessage={
+          pendingBookingEquipment
+            ? `Sign in as a farmer to continue booking ${pendingBookingEquipment.name}.`
+            : null
+        }
+        onClose={() => {
+          setAuthModalOpen(false);
+          setPendingBookingEquipment(null);
+        }}
         onAuthenticated={(authUser) => {
           setUser(authUser);
+          if (authUser.authProvider === 'firebase' && auth.currentUser) {
+            setFirebaseUser(auth.currentUser);
+          }
+          if (pendingBookingEquipment) {
+            const target = pendingBookingEquipment;
+            setPendingBookingEquipment(null);
+            if (authUser.role === 'admin') {
+              setActiveSection('admin');
+              showPageBanner(
+                'Signed in as Hub Admin. Please use a farmer account to submit equipment bookings.',
+                'info',
+                true,
+              );
+            } else if (target.available) {
+              if (!bookVillage.trim() && authUser.village) {
+                setBookVillage(authUser.village);
+              }
+              setBookError(null);
+              setBookingEquipment(target);
+              setPageBanner(null);
+            }
+            return;
+          }
           if (authUser.role === 'admin') {
             setActiveSection('admin');
           }

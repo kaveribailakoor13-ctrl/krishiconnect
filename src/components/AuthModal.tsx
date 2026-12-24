@@ -1,14 +1,67 @@
 import React, { useEffect, useState } from 'react';
-import { signInWithPopup } from 'firebase/auth';
-import { Cloud, KeyRound, Mail, Phone, ShieldCheck, Sprout, UserCheck, X } from 'lucide-react';
+import {
+  createUserWithEmailAndPassword,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  updateProfile,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import { Cloud, KeyRound, Mail, Phone, ShieldCheck, Sprout, Tractor, UserCheck, X } from 'lucide-react';
 import { auth, googleProvider } from '../firebase.ts';
-import { ensureFirebaseUserProfile } from '../services/firestoreService.ts';
+import {
+  ensureFirebaseUserProfile,
+  savePendingSignupMeta,
+} from '../services/firestoreService.ts';
 import type { UserPublic } from '../types.ts';
 import { api, setAuthToken } from '../utils/api.ts';
+
+function formatFirebaseAuthError(err: unknown, fallback: string): string {
+  const code =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : '';
+  switch (code) {
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists. Please sign in instead.';
+    case 'auth/invalid-email':
+      return 'Please enter a valid email address.';
+    case 'auth/invalid-credential':
+    case 'auth/user-not-found':
+    case 'auth/wrong-password':
+      return 'Invalid email or password. Please check your details and try again.';
+    case 'auth/weak-password':
+      return 'Password is too weak. Please use at least 6 characters.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a few minutes and try again.';
+    case 'auth/operation-not-allowed':
+      return 'Email/Password sign-in is not yet enabled in Firebase Console (Authentication → Sign-in method → Email/Password).';
+    case 'auth/network-request-failed':
+      return 'Network error while reaching Firebase Authentication. Check your internet connection.';
+    case 'auth/popup-closed-by-user':
+      return 'Google sign-in popup was closed before completing.';
+    default: {
+      const raw = err instanceof Error ? err.message : fallback;
+      try {
+        const parsed = JSON.parse(raw) as { error?: string };
+        if (parsed && typeof parsed.error === 'string') {
+          return parsed.error.toLowerCase().includes('permission')
+            ? 'Unable to sync your Firebase profile right now. Please ensure your email is verified and try again.'
+            : parsed.error;
+        }
+      } catch {
+        // Keep raw message
+      }
+      return raw || fallback;
+    }
+  }
+}
 
 interface AuthModalProps {
   isOpen: boolean;
   initialTab?: 'farmer' | 'admin';
+  contextMessage?: string | null;
   onClose: () => void;
   onAuthenticated: (user: UserPublic) => void;
 }
@@ -25,15 +78,20 @@ interface OtpStatus {
 export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   initialTab = 'farmer',
+  contextMessage = null,
   onClose,
   onAuthenticated,
 }) => {
   const [tab, setTab] = useState<'farmer' | 'admin'>(initialTab);
   const [farmerMode, setFarmerMode] = useState<'otp' | 'login' | 'register'>('otp');
+  const [authMethodProvider, setAuthMethodProvider] = useState<'firebase' | 'local'>('firebase');
+  const [accountRole, setAccountRole] = useState<'farmer' | 'equipment_owner'>('farmer');
   const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [village, setVillage] = useState('');
   const [password, setPassword] = useState('');
+  const [pendingVerifyUser, setPendingVerifyUser] = useState<FirebaseUser | null>(null);
 
   // OTP state
   const [otpChannel, setOtpChannel] = useState<'sms' | 'email'>('sms');
@@ -49,6 +107,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     null,
   );
   const [adminPasscode, setAdminPasscode] = useState('');
+  const [adminEmail, setAdminEmail] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -57,6 +117,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setTab(initialTab);
     setError(null);
     setInfoMsg(null);
+    setPendingVerifyUser(null);
   }, [initialTab, isOpen]);
 
   useEffect(() => {
@@ -156,15 +217,137 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setInfoMsg(null);
     setLoading(true);
     try {
-      const res =
-        farmerMode === 'login'
-          ? await api.loginFarmer({ phone, password })
-          : await api.registerFarmer({ name, phone, village, password });
-      setAuthToken(res.token);
-      onAuthenticated(res.user);
+      if (authMethodProvider === 'local') {
+        const res =
+          farmerMode === 'login'
+            ? await api.loginFarmer({ phone, password })
+            : await api.registerFarmer({ name, phone, village, password });
+        setAuthToken(res.token);
+        onAuthenticated(res.user);
+        onClose();
+        return;
+      }
+
+      const cleanEmail = email.trim().toLowerCase();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        setError('Please enter a valid email address.');
+        return;
+      }
+      if (password.length < 6) {
+        setError('Password must be at least 6 characters long.');
+        return;
+      }
+
+      if (farmerMode === 'register') {
+        const cleanName = name.trim();
+        const cleanVillage = village.trim();
+        if (!cleanName) {
+          setError('Please enter your full name.');
+          return;
+        }
+        if (!cleanVillage) {
+          setError('Please enter your village or taluk.');
+          return;
+        }
+        const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+        savePendingSignupMeta(cred.user.uid, {
+          displayName: cleanName,
+          village: cleanVillage,
+          phone: phone.trim(),
+          role: accountRole,
+        });
+        await updateProfile(cred.user, { displayName: cleanName }).catch(() => undefined);
+        await sendEmailVerification(cred.user).catch(() => undefined);
+        setAuthToken(null);
+        setPendingVerifyUser(cred.user);
+        setInfoMsg(
+          `Account created! We sent a verification link to ${cleanEmail}. Verify your email, then click "I've Verified My Email" below to submit your registration for Admin approval.`,
+        );
+        return;
+      }
+
+      // Firebase Email/Password Login
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      setAuthToken(null);
+      if (!cred.user.emailVerified) {
+        setPendingVerifyUser(cred.user);
+        setInfoMsg(
+          `Please verify ${cleanEmail} using the link in your inbox before accessing KrishiConnect services.`,
+        );
+        return;
+      }
+      const profile = await ensureFirebaseUserProfile(cred.user);
+      onAuthenticated(profile);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      setError(
+        authMethodProvider === 'firebase'
+          ? formatFirebaseAuthError(err, 'Authentication failed.')
+          : err instanceof Error
+            ? err.message
+            : 'Authentication failed.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCheckEmailVerified = async () => {
+    const target = pendingVerifyUser ?? auth.currentUser;
+    if (!target) return;
+    setError(null);
+    setLoading(true);
+    try {
+      await target.reload();
+      await target.getIdToken(true);
+      const refreshed = auth.currentUser ?? target;
+      if (!refreshed.emailVerified) {
+        setError(
+          'Your email is not verified yet. Please click the verification link in your inbox (check spam too) and try again.',
+        );
+        return;
+      }
+      setAuthToken(null);
+      const profile = await ensureFirebaseUserProfile(refreshed);
+      setPendingVerifyUser(null);
+      onAuthenticated(profile);
+      onClose();
+    } catch (err) {
+      setError(formatFirebaseAuthError(err, 'Could not verify email status right now.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    const target = pendingVerifyUser ?? auth.currentUser;
+    if (!target) return;
+    setError(null);
+    setLoading(true);
+    try {
+      await sendEmailVerification(target);
+      setInfoMsg(`Verification email resent to ${target.email}. Please check your inbox and spam folder.`);
+    } catch (err) {
+      setError(formatFirebaseAuthError(err, 'Could not resend verification email.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Enter your registered email address first, then click Forgot password.');
+      return;
+    }
+    setError(null);
+    setInfoMsg(null);
+    setLoading(true);
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      setInfoMsg(`Password reset instructions sent to ${cleanEmail}.`);
+    } catch (err) {
+      setError(formatFirebaseAuthError(err, 'Could not send password reset email.'));
     } finally {
       setLoading(false);
     }
@@ -197,7 +380,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onAuthenticated(profile);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      setError(formatFirebaseAuthError(err, 'Google sign-in failed.'));
     } finally {
       setLoading(false);
     }
@@ -218,6 +401,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Admin authentication failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleFirebaseAdminEmailLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setInfoMsg(null);
+    setLoading(true);
+    try {
+      const cred = await signInWithEmailAndPassword(auth, adminEmail.trim().toLowerCase(), adminPassword);
+      setAuthToken(null);
+      const profile = await ensureFirebaseUserProfile(cred.user);
+      if (profile.role !== 'admin') {
+        setError('This Firebase account does not have administrator privileges.');
+        return;
+      }
+      onAuthenticated(profile);
+      onClose();
+    } catch (err) {
+      setError(formatFirebaseAuthError(err, 'Firebase admin sign-in failed.'));
     } finally {
       setLoading(false);
     }
@@ -287,6 +492,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         </div>
 
         <div className="p-6">
+          {contextMessage && tab === 'farmer' && (
+            <div className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-950">
+              {contextMessage}
+            </div>
+          )}
           {error && (
             <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
               {error}
@@ -533,10 +743,103 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     </form>
                   )}
                 </div>
+              ) : pendingVerifyUser ? (
+                <div className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-sm text-emerald-950">
+                  <div className="font-semibold">Verify Your Email Address</div>
+                  <p className="text-xs leading-relaxed text-emerald-900">
+                    A verification link has been sent to{' '}
+                    <span className="font-semibold">{pendingVerifyUser.email}</span>. Once you click
+                    the link in your email, return here to complete your registration. New accounts
+                    enter <span className="font-semibold">Pending Admin Approval</span> before booking
+                    or listing equipment.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handleCheckEmailVerified}
+                    className="w-full rounded-lg bg-emerald-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
+                  >
+                    {loading ? 'Checking...' : "I've Verified My Email — Continue"}
+                  </button>
+                  <div className="flex items-center justify-between text-xs">
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={handleResendVerification}
+                      className="font-semibold text-emerald-800 hover:underline disabled:opacity-50"
+                    >
+                      Resend verification email
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingVerifyUser(null);
+                        setError(null);
+                        setInfoMsg(null);
+                      }}
+                      className="text-slate-600 hover:underline"
+                    >
+                      Use another account
+                    </button>
+                  </div>
+                </div>
               ) : (
                 <form onSubmit={handleFarmerSubmit} className="space-y-3">
+                  <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs">
+                    <span className="font-medium text-slate-600">
+                      {authMethodProvider === 'firebase'
+                        ? 'Firebase Cloud (Email & Password)'
+                        : 'Local Mobile Account'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMethodProvider((p) => (p === 'firebase' ? 'local' : 'firebase'));
+                        setError(null);
+                        setInfoMsg(null);
+                      }}
+                      className="font-semibold text-emerald-700 hover:underline"
+                    >
+                      {authMethodProvider === 'firebase' ? 'Use Mobile Phone' : 'Use Email (Cloud)'}
+                    </button>
+                  </div>
+
                   {farmerMode === 'register' && (
                     <>
+                      {authMethodProvider === 'firebase' && (
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700">
+                            Account Type
+                          </label>
+                          <div className="mt-1 grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setAccountRole('farmer')}
+                              className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                                accountRole === 'farmer'
+                                  ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                              }`}
+                            >
+                              <Sprout className="h-3.5 w-3.5" aria-hidden="true" />
+                              Farmer
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAccountRole('equipment_owner')}
+                              className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                                accountRole === 'equipment_owner'
+                                  ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                              }`}
+                            >
+                              <Tractor className="h-3.5 w-3.5" aria-hidden="true" />
+                              Equipment Owner
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       <div>
                         <label className="block text-sm font-medium text-slate-700">Full Name</label>
                         <input
@@ -564,23 +867,68 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     </>
                   )}
 
-                  <div>
-                    <label className="block text-sm font-medium text-slate-700">Mobile Number</label>
-                    <input
-                      type="tel"
-                      required
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
-                      placeholder="10-digit mobile number"
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-700 focus:outline-none"
-                    />
-                  </div>
+                  {authMethodProvider === 'firebase' ? (
+                    <>
+                      <div>
+                        <label className="block text-sm font-medium text-slate-700">
+                          Email Address
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          autoComplete="email"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          placeholder="farmer@example.com"
+                          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-700 focus:outline-none"
+                        />
+                      </div>
+                      {farmerMode === 'register' && (
+                        <div>
+                          <label className="block text-sm font-medium text-slate-700">
+                            Mobile Number (optional)
+                          </label>
+                          <input
+                            type="tel"
+                            value={phone}
+                            onChange={(e) => setPhone(e.target.value)}
+                            placeholder="10-digit mobile number"
+                            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-700 focus:outline-none"
+                          />
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700">Mobile Number</label>
+                      <input
+                        type="tel"
+                        required
+                        value={phone}
+                        onChange={(e) => setPhone(e.target.value)}
+                        placeholder="10-digit mobile number"
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-700 focus:outline-none"
+                      />
+                    </div>
+                  )}
 
                   <div>
-                    <label className="block text-sm font-medium text-slate-700">Password</label>
+                    <div className="flex items-center justify-between">
+                      <label className="block text-sm font-medium text-slate-700">Password</label>
+                      {authMethodProvider === 'firebase' && farmerMode === 'login' && (
+                        <button
+                          type="button"
+                          onClick={handleForgotPassword}
+                          className="text-xs font-medium text-emerald-700 hover:underline"
+                        >
+                          Forgot password?
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="password"
                       required
+                      autoComplete={farmerMode === 'register' ? 'new-password' : 'current-password'}
                       minLength={6}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
@@ -589,12 +937,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     />
                   </div>
 
+                  {authMethodProvider === 'firebase' && farmerMode === 'register' && (
+                    <p className="text-xs leading-relaxed text-slate-500">
+                      New accounts are created with <span className="font-medium">Pending Approval</span> status until verified by the KrishiConnect Hub Admin.
+                    </p>
+                  )}
+
                   <button
                     type="submit"
                     disabled={loading}
                     className="w-full rounded-lg border border-slate-900 bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
                   >
-                    {farmerMode === 'login' ? 'Sign In' : 'Create Farmer Account'}
+                    {loading
+                      ? 'Please wait...'
+                      : farmerMode === 'login'
+                        ? authMethodProvider === 'firebase'
+                          ? 'Sign In with Email'
+                          : 'Sign In'
+                        : authMethodProvider === 'firebase'
+                          ? `Register as ${accountRole === 'equipment_owner' ? 'Equipment Owner' : 'Farmer'}`
+                          : 'Create Farmer Account'}
                   </button>
                 </form>
               )}
@@ -632,46 +994,90 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </div>
           ) : (
-            <form onSubmit={handleAdminSubmit} className="space-y-4">
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
-                <div className="flex items-center gap-2 font-semibold text-slate-900">
-                  <ShieldCheck className="h-4 w-4 text-emerald-700" aria-hidden="true" />
-                  {adminStatus && !adminStatus.claimed
-                    ? 'First-Run Admin Setup'
-                    : 'Administrator Sign In'}
+            <div className="space-y-5">
+              <form onSubmit={handleAdminSubmit} className="space-y-4">
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
+                  <div className="flex items-center gap-2 font-semibold text-slate-900">
+                    <ShieldCheck className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+                    {adminStatus && !adminStatus.claimed
+                      ? 'First-Run Admin Setup'
+                      : 'Hub Administrator Sign In'}
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                    {adminStatus && !adminStatus.claimed
+                      ? 'No admin passcode is configured yet. Set the initial Hub Admin passcode below (stored securely on the server) to manage equipment, bookings, users, and AI knowledge.'
+                      : 'Enter your Hub Administrator passcode (configured via ADMIN_PASSCODE in Settings > Secrets) for local hub overview & OTP logs.'}
+                  </p>
                 </div>
-                <p className="mt-1 text-xs leading-relaxed text-slate-600">
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700">
+                    {adminStatus && !adminStatus.claimed ? 'Create Admin Passcode' : 'Admin Passcode'}
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={adminPasscode}
+                    onChange={(e) => setAdminPasscode(e.target.value)}
+                    placeholder="Enter admin passcode"
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-700 focus:outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
+                >
                   {adminStatus && !adminStatus.claimed
-                    ? 'No admin passcode is configured yet. Set the initial Hub Admin passcode below (stored securely on the server) to manage equipment, bookings, users, and AI knowledge.'
-                    : 'Enter your Hub Administrator passcode (configured via ADMIN_PASSCODE in Settings > Secrets) to view users, incoming requests, usage counts, and fleet controls.'}
-                </p>
+                    ? 'Claim Admin Access & Sign In'
+                    : 'Sign In with Hub Passcode'}
+                </button>
+              </form>
+
+              <div className="relative flex items-center py-0.5">
+                <div className="grow border-t border-slate-200" />
+                <span className="mx-3 text-xs font-medium text-slate-500">or Firebase Cloud Admin</span>
+                <div className="grow border-t border-slate-200" />
               </div>
 
-              <div>
-                <label className="block text-sm font-medium text-slate-700">
-                  {adminStatus && !adminStatus.claimed ? 'Create Admin Passcode' : 'Admin Passcode'}
-                </label>
+              <form onSubmit={handleFirebaseAdminEmailLogin} className="space-y-2.5">
+                <input
+                  type="email"
+                  required
+                  value={adminEmail}
+                  onChange={(e) => setAdminEmail(e.target.value)}
+                  placeholder="Admin email address"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-emerald-700 focus:outline-none"
+                />
                 <input
                   type="password"
                   required
-                  minLength={6}
-                  value={adminPasscode}
-                  onChange={(e) => setAdminPasscode(e.target.value)}
-                  placeholder="Enter admin passcode"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-700 focus:outline-none"
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  placeholder="Admin password"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-emerald-700 focus:outline-none"
                 />
-              </div>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full rounded-lg border border-slate-900 bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                >
+                  Sign In as Firebase Admin
+                </button>
+              </form>
 
               <button
-                type="submit"
+                type="button"
                 disabled={loading}
-                className="w-full rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
+                onClick={handleGoogleSignIn}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-60"
               >
-                {adminStatus && !adminStatus.claimed
-                  ? 'Claim Admin Access & Sign In'
-                  : 'Sign In as Hub Admin'}
+                <Cloud className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+                Sign In with Admin Google Account
               </button>
-            </form>
+            </div>
           )}
         </div>
       </div>
