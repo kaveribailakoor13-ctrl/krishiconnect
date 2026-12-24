@@ -1,0 +1,350 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator membership document managed out-of-band.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "role", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public-free farmer profile stored per authenticated Firebase user (owner/admin readable only).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "village": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["farmer", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "village", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateContact": {
+      "title": "UserPrivateContact",
+      "description": "Isolated PII document storing optional email and phone strictly accessible by the owner or admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "phone", "updatedAt"]
+    },
+    "EquipmentItem": {
+      "title": "EquipmentItem",
+      "description": "Agricultural equipment listing mirrored from KrishiConnect catalog.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Tractor",
+            "Rotavator",
+            "Cultivator",
+            "Harvester",
+            "Sprayer",
+            "Seed Drill",
+            "Plough"
+          ]
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "horsepowerOrCapacity": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "hourlyRate": {
+          "type": "number"
+        },
+        "dailyRate": {
+          "type": "number"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "availabilityNote": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "hubs": {
+          "type": "array",
+          "description": "Up to 10 hub names where this implement is available."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "category",
+        "purpose",
+        "horsepowerOrCapacity",
+        "hourlyRate",
+        "dailyRate",
+        "available",
+        "availabilityNote",
+        "hubs",
+        "updatedAt"
+      ]
+    },
+    "BookingRecord": {
+      "title": "BookingRecord",
+      "description": "Equipment rental booking request submitted by an authenticated farmer.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "farmerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "equipmentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "equipmentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "village": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "durationHours": {
+          "type": "number"
+        },
+        "estimatedTotal": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Pending Admin Approval",
+            "Approved",
+            "Completed",
+            "Cancelled"
+          ]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "farmerName",
+        "equipmentId",
+        "equipmentName",
+        "village",
+        "date",
+        "durationHours",
+        "estimatedTotal",
+        "notes",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RepaymentReminder": {
+      "title": "RepaymentReminder",
+      "description": "Farmer-owned loan repayment reminder synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "loanId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "dueDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "amount": {
+          "type": "number"
+        },
+        "channelNote": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "loanId",
+        "title",
+        "dueDate",
+        "channelNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AvailabilityAlert": {
+      "title": "AvailabilityAlert",
+      "description": "Farmer alert subscription for unavailable agricultural equipment.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "equipmentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "equipmentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "village": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "equipmentId", "equipmentName", "village", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin UID allowlist records (read by self/admin, write denied on client)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Farmer account profile document scoped strictly to owner or admin."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateContact" },
+      "description": "Isolated PII contact subcollection (email/phone) gated by parent owner or admin."
+    },
+    "/equipment/{equipmentId}": {
+      "schema": { "$ref": "#/entities/EquipmentItem" },
+      "description": "Publicly readable agricultural equipment catalog writable only by admins."
+    },
+    "/bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/BookingRecord" },
+      "description": "Equipment rental bookings scoped to owning farmer or admin."
+    },
+    "/reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/RepaymentReminder" },
+      "description": "Loan repayment reminders scoped to owning farmer or admin."
+    },
+    "/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/AvailabilityAlert" },
+      "description": "Equipment availability alerts scoped to owning farmer or admin."
+    }
+  }
+}

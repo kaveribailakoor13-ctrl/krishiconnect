@@ -1,0 +1,6 @@
+{
+  "name": "KrishiConnect",
+  "description": "KrishiConnect agricultural equipment booking platform and multilingual AI farming assistant supporting Kannada, English, Hindi, and Telugu.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,333 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateString(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'kaveribailakoor13@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'village', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'village', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.village is string && data.village.size() >= 1 && data.village.size() <= 120
+        && data.role in ['farmer', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateContact(data) {
+      return data.keys().hasAll(['uid', 'email', 'phone', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() <= 160
+        && data.phone is string && data.phone.size() <= 30
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEquipment(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'category', 'purpose', 'horsepowerOrCapacity',
+          'hourlyRate', 'dailyRate', 'available', 'availabilityNote', 'hubs', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'category', 'purpose', 'horsepowerOrCapacity',
+          'hourlyRate', 'dailyRate', 'available', 'availabilityNote', 'hubs', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.category in ['Tractor', 'Rotavator', 'Cultivator', 'Harvester', 'Sprayer', 'Seed Drill', 'Plough']
+        && data.purpose is string && data.purpose.size() >= 1 && data.purpose.size() <= 400
+        && data.horsepowerOrCapacity is string && data.horsepowerOrCapacity.size() <= 120
+        && data.hourlyRate is number && data.hourlyRate > 0 && data.hourlyRate <= 1000000
+        && data.dailyRate is number && data.dailyRate > 0 && data.dailyRate <= 1000000
+        && data.available is bool
+        && data.availabilityNote is string && data.availabilityNote.size() <= 240
+        && data.hubs is list && data.hubs.size() <= 10
+        && (data.hubs.size() == 0 || data.hubs[0] is string)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBooking(data) {
+      return data.keys().hasAll([
+          'userId', 'farmerName', 'equipmentId', 'equipmentName', 'village',
+          'date', 'durationHours', 'estimatedTotal', 'notes', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'farmerName', 'equipmentId', 'equipmentName', 'village',
+          'date', 'durationHours', 'estimatedTotal', 'notes', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.farmerName is string && data.farmerName.size() >= 1 && data.farmerName.size() <= 120
+        && isValidId(data.equipmentId)
+        && data.equipmentName is string && data.equipmentName.size() >= 1 && data.equipmentName.size() <= 140
+        && data.village is string && data.village.size() >= 1 && data.village.size() <= 120
+        && isValidDateString(data.date)
+        && data.durationHours is number && data.durationHours >= 1 && data.durationHours <= 72
+        && data.estimatedTotal is number && data.estimatedTotal >= 0 && data.estimatedTotal <= 10000000
+        && data.notes is string && data.notes.size() <= 300
+        && data.status in ['Pending Admin Approval', 'Approved', 'Completed', 'Cancelled']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReminder(data) {
+      return data.keys().hasAll([
+          'userId', 'loanId', 'title', 'dueDate', 'channelNote', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'loanId', 'title', 'dueDate', 'amount', 'channelNote', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && isValidId(data.loanId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && isValidDateString(data.dueDate)
+        && (!('amount' in data) || data.amount == null || (data.amount is number && data.amount >= 0 && data.amount <= 100000000))
+        && data.channelNote is string && data.channelNote.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAlert(data) {
+      return data.keys().hasAll(['userId', 'equipmentId', 'equipmentName', 'village', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'equipmentId', 'equipmentName', 'village', 'createdAt'])
+        && isValidId(data.userId)
+        && isValidId(data.equipmentId)
+        && data.equipmentName is string && data.equipmentName.size() >= 1 && data.equipmentName.size() <= 140
+        && data.village is string && data.village.size() >= 1 && data.village.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. Admins allowlist (read-only for self/admin; client writes denied)
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 2. Farmer profiles (strict owner/admin access; no self-assigned admin role)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && isOwner(userId)
+        && incoming().uid == request.auth.uid
+        && incoming().role == 'farmer'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'village', 'updatedAt']))
+          || isAdmin()
+        );
+
+      allow delete: if false;
+
+      // 3. Isolated PII contact subcollection (Master Gate checks parent user doc)
+      match /private/{docId} {
+        allow get: if isValidId(userId)
+          && isValidId(docId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow list: if isValidId(userId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'contact'
+          && isValidPrivateContact(incoming())
+          && isOwner(userId)
+          && incoming().uid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'contact'
+          && isValidPrivateContact(incoming())
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && (
+            (isOwner(userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'updatedAt']))
+            || isAdmin()
+          )
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if false;
+      }
+    }
+
+    // 4. Equipment catalog (publicly readable; admin-only writes)
+    match /equipment/{equipmentId} {
+      allow get: if isValidId(equipmentId);
+      allow list: if true;
+
+      allow create: if isAdmin()
+        && isValidId(equipmentId)
+        && isValidEquipment(incoming())
+        && incoming().id == equipmentId
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(equipmentId)
+        && isValidEquipment(incoming())
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'category', 'purpose', 'horsepowerOrCapacity',
+          'hourlyRate', 'dailyRate', 'available', 'availabilityNote', 'hubs', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(equipmentId);
+    }
+
+    // 5. Bookings (owner/admin read; verified owner create; action-based update + terminal lock)
+    match /bookings/{bookingId} {
+      allow get: if isValidId(bookingId)
+        && isSignedIn()
+        && (existing().userId == request.auth.uid || isAdmin());
+
+      allow list: if isSignedIn()
+        && (existing().userId == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(bookingId)
+        && isValidBooking(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'Pending Admin Approval'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(bookingId)
+        && isValidBooking(incoming())
+        && incoming().userId == existing().userId
+        && incoming().equipmentId == existing().equipmentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Admin can transition booking status
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          // Tier 2: Owner can only cancel active (non-terminal) bookings
+          || (existing().userId == request.auth.uid
+            && existing().status in ['Pending Admin Approval', 'Approved']
+            && incoming().status == 'Cancelled'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+
+      allow delete: if false;
+    }
+
+    // 6. Loan repayment reminders (strictly owner or admin)
+    match /reminders/{reminderId} {
+      allow get: if isValidId(reminderId)
+        && isSignedIn()
+        && (existing().userId == request.auth.uid || isAdmin());
+
+      allow list: if isSignedIn()
+        && (existing().userId == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(reminderId)
+        && isValidReminder(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(reminderId)
+        && isValidReminder(incoming())
+        && incoming().userId == existing().userId
+        && incoming().loanId == existing().loanId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().userId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'dueDate', 'amount', 'channelNote', 'updatedAt']))
+          || isAdmin()
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(reminderId)
+        && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 7. Equipment availability alerts (strictly owner or admin)
+    match /alerts/{alertId} {
+      allow get: if isValidId(alertId)
+        && isSignedIn()
+        && (existing().userId == request.auth.uid || isAdmin());
+
+      allow list: if isSignedIn()
+        && (existing().userId == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(alertId)
+        && isValidAlert(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(alertId)
+        && (existing().userId == request.auth.uid || isAdmin());
+    }
+  }
+}

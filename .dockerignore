@@ -1,0 +1,13 @@
+node_modules
+dist
+.git
+.gitignore
+.env
+.env.*
+data
+*.log
+coverage
+.DS_Store
+DRAFT_firestore.rules
+firestore.rules.test.ts
+security_spec.md
